@@ -318,9 +318,65 @@ FROM summaries ORDER BY created_at DESC LIMIT 10;
 
 ---
 
+## 前置条件：确保 session 干净
+
+**测试前必须检查 session 状态。** 如果主 session 积累了大量消息，gateway 启动时会触发
+长时间的连锁压缩，锁住 session 文件，导致所有请求失败。
+
+```bash
+# 检查主 session 消息数
+openclaw sessions 2>&1 | grep 'agent:main:main'
+
+# 如果 tokens 使用率 > 70% 或显示大量消息，需要先重置
+# 方法 1：在 Dashboard (http://127.0.0.1:18789) 发送 /new
+# 方法 2：等待当前压缩完成
+```
+
+**如果看到 session file lock 错误**：
+```bash
+# 检查锁状态
+ls -la ~/.openclaw/agents/main/sessions/*.lock 2>/dev/null
+
+# 检查锁持有者是否还活着
+cat ~/.openclaw/agents/main/sessions/*.lock 2>/dev/null
+
+# 如果是 gateway 在压缩，等待完成或重启 gateway + 发 /new
+openclaw gateway restart
+# 然后在 Dashboard 发 /new
+```
+
 ## 注意事项
 
-- CLI 模式下，并发请求会导致 session file lock。每条消息之间至少间隔 3 秒。
-- 如果 gateway 连接失败，CLI 会回退到 embedded 模式，此时 LCM 可能不工作。检查 gateway 状态：`openclaw gateway status`
-- 使用 `--session-id main` 确保消息进入主会话（对应 `agent:main:main` session key）
-- 测试完成后清理测试数据：可以用 `/new` 在 OpenClaw 中重置会话
+### Session 管理
+- **测试前先发 `/new` 重置 session**，避免旧 session 的大量消息干扰测试
+- CLI 的 `--session-id` 参数不会创建新的 session key，所有消息都进入 `agent:main:main`
+- 使用 `--session-id main` 确保消息进入主会话
+
+### 并发与锁
+- CLI 模式下，并发请求会导致 session file lock timeout。**每条消息之间至少间隔 5 秒**
+- 不要在后台填充任务运行时同时发回忆测试消息
+- 如果 gateway 连接失败，CLI 会回退到 embedded 模式，此时 LCM 不工作
+
+### 验证回忆来源
+- 测试完成后检查 agent 是否使用了 LCM 工具（lcm_grep/lcm_expand_query），还是从代码文件或摘要直接回答
+- 查询方式：
+```bash
+sqlite3 ~/.openclaw/lcm.db "
+SELECT 'lcm_tools' as source, COUNT(*) as n FROM messages
+WHERE role = 'tool' AND message_id >= <recall_start>
+AND (content LIKE '%lcm_grep%' OR content LIKE '%lcm_expand%')
+UNION ALL
+SELECT 'file_reads', COUNT(*) FROM messages
+WHERE role = 'tool' AND message_id >= <recall_start>
+AND (content LIKE '%package %' OR content LIKE '%import %');
+"
+```
+
+### 模型兼容性
+- 当前默认模型以 `openclaw.json` 中 `agents.list[0].model.primary` 为准
+- 切换模型后需要 `/new` 重置 session 才能生效（旧 session 锁定旧模型）
+- 验证模型：发送"你是什么模型"检查回复
+
+### 清理
+- 测试完成后在 Dashboard 发 `/new` 重置会话
+- 测试数据保留在 SQLite 中不影响正常使用
